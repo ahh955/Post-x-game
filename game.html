@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>TANGKAP KUNANG-KUNANG — satu prompt, satu file</title>
+<style>
+  html, body { margin: 0; padding: 0; height: 100%; background: #060a1a; overflow: hidden; }
+  #cv { display: block; width: 100vw; height: 100vh; touch-action: none; cursor: crosshair; }
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<script>
+'use strict';
+/* TANGKAP KUNANG-KUNANG — catch fireflies in a rice field at night.
+   One file, one prompt: move the jar, catch glowing fireflies, chain combos,
+   grab the rare golden firefly for +100. 60 seconds on the clock.
+   Drawn entirely with canvas code — no images, no network, no sound. */
+
+const cv = document.getElementById('cv');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, DPR = 1, S = 1; // S = scale factor for sizes
+
+function resize() {
+  DPR = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * DPR); cv.height = Math.round(H * DPR);
+  ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  S = Math.min(W, H) / 700;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// ---------- helpers ----------
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const dist2 = (x1, y1, x2, y2) => { const dx = x2 - x1, dy = y2 - y1; return dx * dx + dy * dy; };
+
+// ---------- state ----------
+const GAME_LEN = 60;
+const state = {
+  mode: 'menu',           // menu | play | over
+  score: 0, combo: 0, bestCombo: 0, catches: 0, goldens: 0,
+  timeLeft: GAME_LEN, time: 0,
+  comboTimer: 0,          // seconds left to keep the combo alive
+  scorePop: 0,            // score pop animation timer
+  goldFlash: 0,           // golden-catch screen flash
+  shake: 0,               // screen shake timer
+  goldTimer: 4,           // seconds until the next golden firefly
+  shootTimer: 9,          // seconds until the next shooting star
+};
+const jar = { x: 0, y: 0, tx: 0, ty: 0, kx: 0, ky: 0 }; // kx/ky = keyboard velocity
+const pointer = { x: -999, y: -999, down: false };
+const fireflies = [];
+const particles = [];
+const floats = [];        // floating "+10" score texts
+const rings = [];         // expanding catch rings
+let stars = [];
+let stalks = [];          // rice stalks, 3 depth layers
+let shooting = null;      // shooting star {x,y,vx,vy,life}
+
+function buildSky() {
+  stars = [];
+  const n = Math.round(W * H / 9000);
+  for (let i = 0; i < n; i++) {
+    stars.push({ x: Math.random() * W, y: Math.random() * H * 0.55, r: rand(0.6, 1.9), ph: rand(0, TAU), sp: rand(0.5, 2.2) });
+  }
+  stalks = [];
+  const layers = [
+    { y0: 0.86, n: 26, h: 0.16, col: '#0d2b12' },
+    { y0: 0.90, n: 34, h: 0.20, col: '#123d17' },
+    { y0: 0.94, n: 44, h: 0.24, col: '#17511f' },
+  ];
+  for (const L of layers) {
+    for (let i = 0; i < L.n; i++) {
+      stalks.push({
+        x: (i + Math.random() * 0.9) / L.n * W, base: H * L.y0,
+        h: H * L.h * rand(0.7, 1.15), ph: rand(0, TAU), col: L.col,
+        lean: rand(-14, 14) * S,
+      });
+    }
+  }
+}
+buildSky();
+window.addEventListener('resize', buildSky);
+jar.x = jar.tx = W / 2; jar.y = jar.ty = H * 0.55;
+
+// ---------- fireflies ----------
+function makeFirefly(gold) {
+  const margin = 40 * S;
+  return {
+    x: rand(margin, W - margin), y: rand(H * 0.12, H * 0.82),
+    vx: 0, vy: 0, ang: rand(0, TAU), turn: 0,
+    size: (gold ? rand(6.5, 8) : rand(3.2, 5)) * S,
+    ph: rand(0, TAU), blink: rand(1.6, 3.4),
+    gold: !!gold, life: gold ? 6 : Infinity,
+    speed: (gold ? rand(95, 130) : rand(28, 62)) * S,
+    hue: gold ? 42 : rand(58, 82),
+  };
+}
+function spawnFireflies() {
+  fireflies.length = 0;
+  const n = 16;
+  for (let i = 0; i < n; i++) fireflies.push(makeFirefly(false));
+}
+spawnFireflies();
+
+// ---------- input ----------
+function setPointer(x, y) { pointer.x = x; pointer.y = y; jar.tx = x; jar.ty = y; }
+cv.addEventListener('pointermove', e => setPointer(e.clientX, e.clientY));
+cv.addEventListener('pointerdown', e => { setPointer(e.clientX, e.clientY); pointer.down = true; onTap(e.clientX, e.clientY); });
+cv.addEventListener('pointerup', () => { pointer.down = false; });
+const keys = {};
+window.addEventListener('keydown', e => {
+  keys[e.key] = true;
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+  if (e.key === ' ' || e.key === 'Enter') onTap(W / 2, H / 2);
+});
+window.addEventListener('keyup', e => { keys[e.key] = false; });
+
+function onTap(x, y) {
+  if (state.mode === 'menu') { startGame(); return; }
+  if (state.mode === 'over') {
+    // restart button zone (center panel)
+    if (Math.abs(x - W / 2) < 150 * S && Math.abs(y - (H * 0.66)) < 34 * S) startGame();
+    return;
+  }
+}
+
+// ---------- game flow ----------
+function startGame() {
+  state.mode = 'play';
+  state.score = 0; state.combo = 0; state.bestCombo = 0;
+  state.catches = 0; state.goldens = 0;
+  state.timeLeft = GAME_LEN; state.time = 0;
+  state.comboTimer = 0; state.goldTimer = 4; state.shootTimer = 9;
+  particles.length = 0; floats.length = 0; rings.length = 0;
+  spawnFireflies();
+  jar.x = jar.tx = W / 2; jar.y = jar.ty = H * 0.55;
+}
+function endGame() {
+  state.mode = 'over';
+  if (state.combo > state.bestCombo) state.bestCombo = state.combo;
+}
+
+// ---------- catching ----------
+function multiplier() { return Math.min(1 + Math.floor(state.combo / 3), 5); }
+
+function catchFirefly(f, i) {
+  const mult = multiplier();
+  const pts = (f.gold ? 100 : 10) * mult;
+  state.score += pts;
+  state.catches++;
+  state.combo++;
+  state.comboTimer = 2.5;
+  if (state.combo > state.bestCombo) state.bestCombo = state.combo;
+  state.scorePop = 0.25;
+  floats.push({ x: f.x, y: f.y - 14 * S, text: '+' + pts, life: 1, gold: f.gold, size: (f.gold ? 34 : 24) * S });
+  rings.push({ x: f.x, y: f.y, r: 6 * S, life: 1, gold: f.gold });
+  const nP = f.gold ? 42 : 14;
+  for (let k = 0; k < nP; k++) {
+    const a = rand(0, TAU), sp = rand(40, f.gold ? 320 : 180) * S;
+    particles.push({
+      x: f.x, y: f.y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 30 * S,
+      life: rand(0.4, 0.9), max: 0.9, size: rand(1.5, 3.5) * S,
+      gold: f.gold, hue: f.gold ? 45 : f.hue,
+    });
+  }
+  if (f.gold) {
+    state.goldens++;
+    state.goldFlash = 0.5;
+    state.shake = 0.35;
+    floats.push({ x: W / 2, y: H * 0.3, text: 'KUNANG EMAS! +' + pts, life: 1.4, gold: true, size: 40 * S });
+  }
+  // respawn a fresh one far from the jar
+  let nf;
+  do { nf = makeFirefly(false); } while (dist2(nf.x, nf.y, jar.x, jar.y) < 200 * 200 * S * S);
+  fireflies[i] = nf;
+}
+
+function spawnGolden() {
+  fireflies.push(makeFirefly(true));
+}
+
+// ---------- update ----------
+function update(dt) {
+  state.time += dt;
+  if (state.scorePop > 0) state.scorePop -= dt;
+  if (state.goldFlash > 0) state.goldFlash -= dt;
+  if (state.shake > 0) state.shake -= dt;
+  if (state.comboTimer > 0) {
+    state.comboTimer -= dt;
+    if (state.comboTimer <= 0) state.combo = 0;
+  }
+  // shooting star
+  state.shootTimer -= dt;
+  if (state.shootTimer <= 0) {
+    state.shootTimer = rand(11, 20);
+    shooting = { x: rand(W * 0.2, W * 0.9), y: rand(H * 0.05, H * 0.2), vx: -520 * S, vy: 220 * S, life: 0.9 };
+  }
+  if (shooting) {
+    shooting.x += shooting.vx * dt; shooting.y += shooting.vy * dt; shooting.life -= dt;
+    if (shooting.life <= 0) shooting = null;
+  }
+  // particles / floats / rings
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx * dt; p.y += p.vy * dt; p.vy += 160 * S * dt; p.life -= dt;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = floats.length - 1; i >= 0; i--) {
+    const f = floats[i];
+    f.y -= 46 * S * dt; f.life -= dt * 0.9;
+    if (f.life <= 0) floats.splice(i, 1);
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.r += 260 * S * dt; r.life -= dt * 2.2;
+    if (r.life <= 0) rings.splice(i, 1);
+  }
+  if (state.mode !== 'play') return;
+
+  // timer
+  state.timeLeft -= dt;
+  if (state.timeLeft <= 0) { state.timeLeft = 0; endGame(); return; }
+
+  // golden spawner
+  state.goldTimer -= dt;
+  if (state.goldTimer <= 0) {
+    state.goldTimer = rand(9, 16);
+    spawnGolden();
+  }
+
+  // jar: pointer easing + arrow keys
+  const kSpeed = 520 * S;
+  if (keys.ArrowLeft) jar.tx -= kSpeed * dt;
+  if (keys.ArrowRight) jar.tx += kSpeed * dt;
+  if (keys.ArrowUp) jar.ty -= kSpeed * dt;
+  if (keys.ArrowDown) jar.ty += kSpeed * dt;
+  jar.tx = clamp(jar.tx, 20, W - 20); jar.ty = clamp(jar.ty, 20, H - 20);
+  jar.x += (jar.tx - jar.x) * Math.min(1, dt * 14);
+  jar.y += (jar.ty - jar.y) * Math.min(1, dt * 14);
+
+  // fireflies wander
+  const jarR = 46 * S;
+  for (let i = fireflies.length - 1; i >= 0; i--) {
+    const f = fireflies[i];
+    f.turn -= dt;
+    if (f.turn <= 0) { f.turn = rand(0.4, 1.4); f.ang += rand(-1.1, 1.1); }
+    f.vx = Math.cos(f.ang) * f.speed;
+    f.vy = Math.sin(f.ang) * f.speed * 0.7 + Math.sin(state.time * 1.7 + f.ph) * 12 * S;
+    f.x += f.vx * dt; f.y += f.vy * dt;
+    if (f.x < 16) { f.x = 16; f.ang = Math.PI - f.ang; }
+    if (f.x > W - 16) { f.x = W - 16; f.ang = Math.PI - f.ang; }
+    if (f.y < H * 0.08) { f.y = H * 0.08; f.ang = -f.ang; }
+    if (f.y > H * 0.88) { f.y = H * 0.88; f.ang = -f.ang; }
+    if (f.gold) {
+      f.life -= dt;
+      if (f.life <= 0) { fireflies.splice(i, 1); continue; }
+    }
+    // catch?
+    const rr = jarR + f.size;
+    if (dist2(f.x, f.y, jar.x, jar.y) < rr * rr) catchFirefly(f, i);
+  }
+}
+
+// ---------- drawing ----------
+function drawSky() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#070b24');
+  g.addColorStop(0.45, '#101838');
+  g.addColorStop(0.75, '#1a2340');
+  g.addColorStop(1, '#0a1410');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+  // stars
+  for (const s of stars) {
+    const a = 0.35 + 0.65 * Math.abs(Math.sin(state.time * s.sp + s.ph));
+    ctx.globalAlpha = a;
+    ctx.fillStyle = '#dfe8ff';
+    ctx.beginPath(); ctx.arc(s.x, s.y, s.r, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  // moon + halo
+  const mx = W * 0.8, my = H * 0.12, mr = 34 * S;
+  const halo = ctx.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 3.2);
+  halo.addColorStop(0, 'rgba(255, 246, 200, 0.30)');
+  halo.addColorStop(1, 'rgba(255, 246, 200, 0)');
+  ctx.fillStyle = halo;
+  ctx.beginPath(); ctx.arc(mx, my, mr * 3.2, 0, TAU); ctx.fill();
+  ctx.fillStyle = '#fff6c8';
+  ctx.beginPath(); ctx.arc(mx, my, mr, 0, TAU); ctx.fill();
+  ctx.fillStyle = 'rgba(220, 205, 150, 0.5)';
+  ctx.beginPath(); ctx.arc(mx - mr * 0.3, my - mr * 0.2, mr * 0.18, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(mx + mr * 0.25, my + mr * 0.3, mr * 0.13, 0, TAU); ctx.fill();
+  // shooting star
+  if (shooting) {
+    ctx.globalAlpha = Math.max(0, shooting.life);
+    ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 2 * S; ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(shooting.x, shooting.y);
+    ctx.lineTo(shooting.x - shooting.vx * 0.14, shooting.y - shooting.vy * 0.14);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+  // far hills
+  ctx.fillStyle = '#0b1a26';
+  ctx.beginPath();
+  ctx.moveTo(0, H * 0.82);
+  ctx.quadraticCurveTo(W * 0.3, H * 0.74, W * 0.55, H * 0.81);
+  ctx.quadraticCurveTo(W * 0.8, H * 0.86, W, H * 0.79);
+  ctx.lineTo(W, H); ctx.lineTo(0, H); ctx.closePath(); ctx.fill();
+}
+
+function drawField() {
+  // paddy water glints
+  ctx.fillStyle = '#0c1f16';
+  ctx.fillRect(0, H * 0.86, W, H * 0.14);
+  for (const s of stalks) {
+    const sway = Math.sin(state.time * 1.1 + s.ph) * 7 * S;
+    ctx.strokeStyle = s.col;
+    ctx.lineWidth = 2.4 * S;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(s.x, s.base + 6);
+    ctx.quadraticCurveTo(s.x + s.lean * 0.4 + sway * 0.4, s.base - s.h * 0.55, s.x + s.lean + sway, s.base - s.h);
+    ctx.stroke();
+    // grain head
+    ctx.fillStyle = '#2a6b2f';
+    ctx.beginPath(); ctx.arc(s.x + s.lean + sway, s.base - s.h, 3.2 * S, 0, TAU); ctx.fill();
+  }
+}
+
+function drawFirefly(f) {
+  const blink = 0.55 + 0.45 * Math.sin(state.time * f.blink + f.ph);
+  const glowR = f.size * (f.gold ? 7 : 5) * (0.7 + 0.3 * blink);
+  const col = f.gold ? '255, 190, 60' : `210, 255, ${f.gold ? 90 : 110}`;
+  const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, glowR);
+  g.addColorStop(0, `rgba(${col}, ${0.85 * blink})`);
+  g.addColorStop(0.35, `rgba(${col}, ${0.30 * blink})`);
+  g.addColorStop(1, `rgba(${col}, 0)`);
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(f.x, f.y, glowR, 0, TAU); ctx.fill();
+  // body
+  ctx.fillStyle = f.gold ? '#ffe9a8' : '#eaffb0';
+  ctx.beginPath(); ctx.arc(f.x, f.y, f.size * 0.55, 0, TAU); ctx.fill();
+  // golden sparkles
+  if (f.gold) {
+    ctx.fillStyle = 'rgba(255, 220, 120, 0.9)';
+    for (let k = 0; k < 4; k++) {
+      const a = state.time * 2.4 + k * 1.7;
+      const r = f.size * 2.2;
+      ctx.beginPath();
+      ctx.arc(f.x + Math.cos(a) * r, f.y + Math.sin(a) * r, 1.6 * S, 0, TAU);
+      ctx.fill();
+    }
+  }
+}
+
+function drawJar() {
+  const jr = 46 * S;
+  ctx.save();
+  ctx.translate(jar.x, jar.y);
+  // glass glow
+  const g = ctx.createRadialGradient(0, 0, jr * 0.2, 0, 0, jr * 1.35);
+  g.addColorStop(0, 'rgba(190, 230, 255, 0.20)');
+  g.addColorStop(1, 'rgba(190, 230, 255, 0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(0, 0, jr * 1.35, 0, TAU); ctx.fill();
+  // jar body
+  ctx.fillStyle = 'rgba(200, 235, 255, 0.16)';
+  ctx.strokeStyle = 'rgba(235, 248, 255, 0.85)';
+  ctx.lineWidth = 2.5 * S;
+  roundRect(-jr * 0.72, -jr * 0.85, jr * 1.44, jr * 1.7, jr * 0.42);
+  ctx.fill(); ctx.stroke();
+  // lid
+  ctx.fillStyle = '#8a6b3f';
+  roundRect(-jr * 0.72, -jr * 1.02, jr * 1.44, jr * 0.24, jr * 0.1);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+  ctx.lineWidth = 1.2 * S;
+  roundRect(-jr * 0.72, -jr * 1.02, jr * 1.44, jr * 0.24, jr * 0.1);
+  ctx.stroke();
+  // highlight
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.65)';
+  ctx.lineWidth = 3 * S; ctx.lineCap = 'round';
+  ctx.beginPath(); ctx.moveTo(-jr * 0.42, -jr * 0.6); ctx.lineTo(-jr * 0.5, jr * 0.25); ctx.stroke();
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawFx() {
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.gold ? '#ffd75e' : `hsl(${p.hue}, 100%, 68%)`;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+  for (const r of rings) {
+    ctx.globalAlpha = Math.max(0, r.life);
+    ctx.strokeStyle = r.gold ? '#ffd75e' : '#d8ff7a';
+    ctx.lineWidth = 3 * S;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, TAU); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+  for (const f of floats) {
+    const pop = 1 + 0.35 * Math.max(0, f.life - 0.8);
+    ctx.globalAlpha = Math.min(1, f.life * 1.4);
+    ctx.font = `900 ${Math.round(f.size * pop)}px system-ui, sans-serif`;
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.lineWidth = 5 * S; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+    ctx.strokeText(f.text, f.x, f.y);
+    ctx.fillStyle = f.gold ? '#ffd75e' : '#eaffb0';
+    ctx.fillText(f.text, f.x, f.y);
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawHUD() {
+  const pad = 16 * S;
+  // score (pops on change)
+  const pop = 1 + 0.3 * Math.max(0, state.scorePop / 0.25);
+  ctx.textAlign = 'left'; ctx.textBaseline = 'top';
+  ctx.font = `900 ${Math.round(30 * S * pop)}px system-ui, sans-serif`;
+  ctx.lineWidth = 5 * S; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.strokeText('SKOR ' + state.score, pad, pad);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('SKOR ' + state.score, pad, pad);
+  // timer bar + seconds
+  const tw = W * 0.34;
+  const tx = W - tw - pad;
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  roundRect(tx, pad + 4 * S, tw, 16 * S, 8 * S); ctx.fill();
+  const frac = state.timeLeft / GAME_LEN;
+  ctx.fillStyle = frac > 0.25 ? '#ffd75e' : '#ff5d5d';
+  roundRect(tx, pad + 4 * S, Math.max(10 * S, tw * frac), 16 * S, 8 * S); ctx.fill();
+  ctx.font = `900 ${Math.round(26 * S)}px system-ui, sans-serif`;
+  ctx.textAlign = 'right';
+  ctx.lineWidth = 5 * S; ctx.strokeStyle = 'rgba(0,0,0,0.55)';
+  ctx.strokeText(Math.ceil(state.timeLeft) + ' dtk', W - pad, pad + 26 * S);
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(Math.ceil(state.timeLeft) + ' dtk', W - pad, pad + 26 * S);
+  // combo
+  if (state.combo >= 3) {
+    const pulse = 1 + 0.12 * Math.sin(state.time * 10);
+    ctx.textAlign = 'center';
+    ctx.font = `900 ${Math.round(44 * S * pulse)}px system-ui, sans-serif`;
+    ctx.lineWidth = 7 * S; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+    ctx.strokeText('KOMBO x' + multiplier(), W / 2, H * 0.1);
+    ctx.fillStyle = '#ffd75e';
+    ctx.fillText('KOMBO x' + multiplier(), W / 2, H * 0.1);
+    // combo timer bar
+    const bw = 120 * S;
+    ctx.fillStyle = 'rgba(0,0,0,0.45)';
+    roundRect(W / 2 - bw / 2, H * 0.1 + 52 * S, bw, 7 * S, 3.5 * S); ctx.fill();
+    ctx.fillStyle = '#ffd75e';
+    roundRect(W / 2 - bw / 2, H * 0.1 + 52 * S, bw * (state.comboTimer / 2.5), 7 * S, 3.5 * S); ctx.fill();
+  }
+  // hint
+  ctx.textAlign = 'center';
+  ctx.font = `${Math.round(15 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.6)';
+  ctx.fillText('Tangkap kunang-kunang dengan toples — emas = +100!', W / 2, H - 14 * S);
+}
+
+function drawMenu() {
+  ctx.fillStyle = 'rgba(4, 8, 24, 0.55)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  const titleSize = Math.round(64 * S);
+  ctx.font = `900 ${titleSize}px system-ui, sans-serif`;
+  ctx.lineWidth = 8 * S; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+  ctx.strokeText('TANGKAP', W / 2, H * 0.3);
+  ctx.fillStyle = '#eaffb0';
+  ctx.fillText('TANGKAP', W / 2, H * 0.3);
+  ctx.strokeText('KUNANG-KUNANG', W / 2, H * 0.3 + titleSize * 1.05);
+  ctx.fillStyle = '#ffd75e';
+  ctx.fillText('KUNANG-KUNANG', W / 2, H * 0.3 + titleSize * 1.05);
+  ctx.font = `${Math.round(20 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('Tangkap kunang-kunang sebanyak-banyaknya', W / 2, H * 0.47);
+  ctx.fillText('dalam 60 detik. Emas = +100!', W / 2, H * 0.47 + 28 * S);
+  const blink = 0.6 + 0.4 * Math.sin(state.time * 4);
+  ctx.globalAlpha = blink;
+  ctx.font = `900 ${Math.round(26 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('▶ KLIK UNTUK MULAI', W / 2, H * 0.58);
+  ctx.globalAlpha = 1;
+  ctx.font = `${Math.round(16 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = 'rgba(255,255,255,0.65)';
+  ctx.fillText('Mouse / jari / tombol panah', W / 2, H * 0.64);
+}
+
+function drawOver() {
+  ctx.fillStyle = 'rgba(4, 8, 24, 0.72)';
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.font = `900 ${Math.round(52 * S)}px system-ui, sans-serif`;
+  ctx.lineWidth = 7 * S; ctx.strokeStyle = 'rgba(0,0,0,0.6)';
+  ctx.strokeText('WAKTU HABIS!', W / 2, H * 0.3);
+  ctx.fillStyle = '#ffd75e';
+  ctx.fillText('WAKTU HABIS!', W / 2, H * 0.3);
+  ctx.font = `${Math.round(20 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText('SKOR AKHIR', W / 2, H * 0.42);
+  ctx.font = `900 ${Math.round(84 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#eaffb0';
+  ctx.fillText(String(state.score), W / 2, H * 0.5);
+  ctx.font = `${Math.round(20 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#ffffff';
+  ctx.fillText(`Tangkapan: ${state.catches}   •   Kombo terbaik: ${state.bestCombo}   •   Emas: ${state.goldens}`, W / 2, H * 0.58);
+  // restart button
+  ctx.fillStyle = '#ffd75e';
+  roundRect(W / 2 - 150 * S, H * 0.66 - 34 * S, 300 * S, 68 * S, 14 * S);
+  ctx.fill();
+  ctx.font = `900 ${Math.round(26 * S)}px system-ui, sans-serif`;
+  ctx.fillStyle = '#191419';
+  ctx.fillText('MAIN LAGI', W / 2, H * 0.66 + 1);
+}
+
+// ---------- main loop ----------
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  ctx.save();
+  if (state.shake > 0) {
+    const m = 7 * S * state.shake;
+    ctx.translate(rand(-m, m), rand(-m, m));
+  }
+  drawSky();
+  drawField();
+  for (const f of fireflies) drawFirefly(f);
+  if (state.mode !== 'menu') drawJar();
+  drawFx();
+  if (state.mode === 'play') drawHUD();
+  if (state.mode === 'menu') drawMenu();
+  if (state.mode === 'over') drawOver();
+  if (state.goldFlash > 0) {
+    ctx.fillStyle = `rgba(255, 215, 94, ${state.goldFlash * 0.45})`;
+    ctx.fillRect(-20, -20, W + 40, H + 40);
+  }
+  ctx.restore();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---------- test hooks (used by the playtest driver only) ----------
+window.__game = {
+  get state() { return state.mode; },
+  get score() { return state.score; },
+  get combo() { return state.combo; },
+  get bestCombo() { return state.bestCombo; },
+  get catches() { return state.catches; },
+  get goldens() { return state.goldens; },
+  get timeLeft() { return state.timeLeft; },
+  get fireflies() { return fireflies.map(f => ({ x: f.x, y: f.y, gold: f.gold })); },
+  get jar() { return { x: jar.x, y: jar.y }; },
+  start: startGame,
+  spawnGolden,
+  setTimeLeft: s => { state.timeLeft = s; },
+};
+</script>
+</body>
+</html>
